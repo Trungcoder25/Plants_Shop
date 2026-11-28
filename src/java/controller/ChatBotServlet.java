@@ -58,6 +58,11 @@ public class ChatBotServlet extends HttpServlet {
     // Nếu để trống, hệ thống sẽ tự chạy chế độ Trợ lý Nội bộ thông minh dựa trên MySQL
     // Đọc tự động từ mục Environment trên Render
     private static final String GEMINI_API_KEY = System.getenv("GEMINI_API_KEY");
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+    private static String cachedCatalogSummary = null;
+    private static long lastCacheTime = 0;
 
     private String escapeJson(String text) {
         if (text == null) {
@@ -144,39 +149,37 @@ public class ChatBotServlet extends HttpServlet {
     private String callGeminiAI(String userMessage, List<Product> catalog) {
         try {
             String apiKey = (GEMINI_API_KEY != null) ? GEMINI_API_KEY.trim() : "";
-            StringBuilder catalogContext = new StringBuilder("Danh sách cây đang bán tại Plants_shop:\n");
-            for (Product p : catalog) {
-                // Loại bỏ thẻ HTML trong careGuide để tránh làm hỏng chuỗi JSON
-                String cleanGuide = (p.getCareGuide() != null)
-                        ? p.getCareGuide().replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim()
-                        : "";
-                catalogContext.append(String.format("- %s (Giá: %,.0fđ, Ánh sáng: %s, Độ khó: %s, Chăm sóc: %s)\n",
-                        p.getName(), p.getPrice(), p.getLightLevel(), p.getCareDifficulty(), cleanGuide));
+
+            // Cache danh sách 57 cây trong 10 phút để không phải tạo lại chuỗi mỗi lần chat
+            if (cachedCatalogSummary == null || System.currentTimeMillis() - lastCacheTime > 600_000) {
+                StringBuilder sb = new StringBuilder("Danh sách cây tại Plants_shop:\n");
+                for (Product p : catalog) {
+                    sb.append(String.format("- %s | Giá: %,.0fđ | Sáng: %s | Mức độ: %s\n",
+                            p.getName(), p.getPrice(), p.getLightLevel(), p.getCareDifficulty()));
+                }
+                cachedCatalogSummary = sb.toString();
+                lastCacheTime = System.currentTimeMillis();
             }
 
-            String systemPrompt = "Bạn là Nghệ nhân tư vấn cây cảnh của hệ thống Plants_shop (phong cách tận tâm như dược sĩ Long Châu). "
-                    + "Hãy trả lời ngắn gọn (tối đa 3-4 câu), thân thiện bằng tiếng Việt, dựa trên dữ liệu vườn cây sau:\n"
-                    + catalogContext + "\nCâu hỏi khách hàng: " + userMessage;
+            String systemPrompt = "Bạn là Nghệ nhân tư vấn cây cảnh của Plants_shop. "
+                    + "Trả lời ngắn gọn (2-3 câu), tự nhiên bằng tiếng Việt, KHÔNG dùng ký tự định dạng markdown như ** hay #, dựa trên kho cây:\n"
+                    + cachedCatalogSummary + "\nKhách hỏi: " + userMessage;
 
-            String requestBody = "{\"contents\":[{\"parts\":[{\"text\":\"" + escapeJson(systemPrompt) + "\"}]}]}";
+            // Tắt thinkingBudget (= 0) và giới hạn maxOutputTokens để phản hồi tức thì
+            String requestBody = "{"
+                    + "\"contents\":[{\"parts\":[{\"text\":\"" + escapeJson(systemPrompt) + "\"}]}],"
+                    + "\"generationConfig\":{\"maxOutputTokens\":250,\"temperature\":0.7,\"thinkingConfig\":{\"thinkingBudget\":0}}"
+                    + "}";
 
-            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
             HttpRequest httpRequest = HttpRequest.newBuilder()
                     .uri(URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=" + apiKey))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8))
                     .build();
 
-            HttpResponse<String> httpResponse = client.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> httpResponse = HTTP_CLIENT.send(httpRequest, HttpResponse.BodyHandlers.ofString());
             String body = httpResponse.body();
 
-            // Nếu HTTP status không phải 200 (thành công), trả về mã lỗi để kiểm tra
-            if (httpResponse.statusCode() != 200) {
-                System.err.println("Gemini API Error (" + httpResponse.statusCode() + "): " + body);
-                return "Lỗi kết nối AI (Mã " + httpResponse.statusCode() + "). Chi tiết: " + body;
-            }
-
-            // Trích xuất nội dung trường "text" từ phản hồi JSON của Gemini
             int textIdx = body.indexOf("\"text\":");
             if (textIdx != -1) {
                 int startQuote = body.indexOf("\"", textIdx + 7) + 1;
@@ -193,7 +196,6 @@ public class ChatBotServlet extends HttpServlet {
             }
         } catch (Exception e) {
             e.printStackTrace();
-            return "Lỗi ngoại lệ khi gọi AI: " + e.getMessage();
         }
         return "Chào bạn! Vườn cây Plants_shop sẵn sàng hỗ trợ chọn cây theo ánh sáng phòng và hướng dẫn trị vàng lá. Bạn muốn tìm cây cho không gian nào ạ?";
     }
