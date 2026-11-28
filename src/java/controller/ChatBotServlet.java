@@ -56,7 +56,8 @@ public class ChatBotServlet extends HttpServlet {
     }
     // Dán Gemini API Key của bạn vào đây (lấy miễn phí tại aistudio.google.com)
     // Nếu để trống, hệ thống sẽ tự chạy chế độ Trợ lý Nội bộ thông minh dựa trên MySQL
-    private static final String GEMINI_API_KEY = "";
+    // Đọc tự động từ mục Environment trên Render
+    private static final String GEMINI_API_KEY = System.getenv("GEMINI_API_KEY");
 
     private String escapeJson(String text) {
         if (text == null) return "";
