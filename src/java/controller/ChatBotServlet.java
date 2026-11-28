@@ -60,11 +60,13 @@ public class ChatBotServlet extends HttpServlet {
     private static final String GEMINI_API_KEY = System.getenv("GEMINI_API_KEY");
 
     private String escapeJson(String text) {
-        if (text == null) return "";
+        if (text == null) {
+            return "";
+        }
         return text.replace("\\", "\\\\")
-                   .replace("\"", "\\\"")
-                   .replace("\n", "\\n")
-                   .replace("\r", "");
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+                .replace("\r", "");
     }
 
     // <editor-fold defaultstate="collapsed" desc="HttpServlet methods. Click on the + sign on the left to edit the code.">
@@ -122,12 +124,14 @@ public class ChatBotServlet extends HttpServlet {
         for (int i = 0; i < matchedProducts.size(); i++) {
             Product p = matchedProducts.get(i);
             json.append("{")
-                .append("\"id\":").append(p.getId()).append(",")
-                .append("\"name\":\"").append(escapeJson(p.getName())).append("\",")
-                .append("\"price\":").append((long) p.getPrice()).append(",")
-                .append("\"image\":\"").append(escapeJson(p.getImage())).append("\"")
-                .append("}");
-            if (i < matchedProducts.size() - 1) json.append(",");
+                    .append("\"id\":").append(p.getId()).append(",")
+                    .append("\"name\":\"").append(escapeJson(p.getName())).append("\",")
+                    .append("\"price\":").append((long) p.getPrice()).append(",")
+                    .append("\"image\":\"").append(escapeJson(p.getImage())).append("\"")
+                    .append("}");
+            if (i < matchedProducts.size() - 1) {
+                json.append(",");
+            }
         }
         json.append("]}");
 
@@ -135,14 +139,19 @@ public class ChatBotServlet extends HttpServlet {
             out.print(json.toString());
         }
     }
-    
+
     // Gọi Gemini 2.5 Flash API bằng HttpClient chuẩn của Java 11+
     private String callGeminiAI(String userMessage, List<Product> catalog) {
         try {
+            String apiKey = (GEMINI_API_KEY != null) ? GEMINI_API_KEY.trim() : "";
             StringBuilder catalogContext = new StringBuilder("Danh sách cây đang bán tại Plants_shop:\n");
             for (Product p : catalog) {
+                // Loại bỏ thẻ HTML trong careGuide để tránh làm hỏng chuỗi JSON
+                String cleanGuide = (p.getCareGuide() != null)
+                        ? p.getCareGuide().replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim()
+                        : "";
                 catalogContext.append(String.format("- %s (Giá: %,.0fđ, Ánh sáng: %s, Độ khó: %s, Chăm sóc: %s)\n",
-                        p.getName(), p.getPrice(), p.getLightLevel(), p.getCareDifficulty(), p.getCareGuide()));
+                        p.getName(), p.getPrice(), p.getLightLevel(), p.getCareDifficulty(), cleanGuide));
             }
 
             String systemPrompt = "Bạn là Nghệ nhân tư vấn cây cảnh của hệ thống Plants_shop (phong cách tận tâm như dược sĩ Long Châu). "
@@ -151,9 +160,9 @@ public class ChatBotServlet extends HttpServlet {
 
             String requestBody = "{\"contents\":[{\"parts\":[{\"text\":\"" + escapeJson(systemPrompt) + "\"}]}]}";
 
-            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+            HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
             HttpRequest httpRequest = HttpRequest.newBuilder()
-                    .uri(URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + GEMINI_API_KEY))
+                    .uri(URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + apiKey))
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8))
                     .build();
@@ -161,25 +170,34 @@ public class ChatBotServlet extends HttpServlet {
             HttpResponse<String> httpResponse = client.send(httpRequest, HttpResponse.BodyHandlers.ofString());
             String body = httpResponse.body();
 
+            // Nếu HTTP status không phải 200 (thành công), trả về mã lỗi để kiểm tra
+            if (httpResponse.statusCode() != 200) {
+                System.err.println("Gemini API Error (" + httpResponse.statusCode() + "): " + body);
+                return "Lỗi kết nối AI (Mã " + httpResponse.statusCode() + "). Chi tiết: " + body;
+            }
+
             // Trích xuất nội dung trường "text" từ phản hồi JSON của Gemini
             int textIdx = body.indexOf("\"text\":");
             if (textIdx != -1) {
                 int startQuote = body.indexOf("\"", textIdx + 7) + 1;
                 int endQuote = startQuote;
                 while (endQuote < body.length()) {
-                    if (body.charAt(endQuote) == '"' && body.charAt(endQuote - 1) != '\\') break;
+                    if (body.charAt(endQuote) == '"' && body.charAt(endQuote - 1) != '\\') {
+                        break;
+                    }
                     endQuote++;
                 }
                 return body.substring(startQuote, endQuote)
-                           .replace("\\n", "\n")
-                           .replace("\\\"", "\"");
+                        .replace("\\n", "\n")
+                        .replace("\\\"", "\"");
             }
         } catch (Exception e) {
             e.printStackTrace();
+            return "Lỗi ngoại lệ khi gọi AI: " + e.getMessage();
         }
         return "Chào bạn! Vườn cây Plants_shop sẵn sàng hỗ trợ chọn cây theo ánh sáng phòng và hướng dẫn trị vàng lá. Bạn muốn tìm cây cho không gian nào ạ?";
     }
-    
+
     // Chế độ dự phòng thông minh: Phân tích ý định & truy xuất CSDL ngay cả khi chưa nhập API Key
     private String generateSmartLocalReply(String msg, List<Product> matched) {
         String lower = msg.toLowerCase();
