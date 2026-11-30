@@ -1,9 +1,7 @@
-/*
- * Click nbfs://nbhost/SystemFileSystem/Templates/Licenses/license-default.txt to change this license
- * Click nbfs://nbhost/SystemFileSystem/Templates/JSP_Servlet/Servlet.java to edit this template
- */
 package controller;
 
+import chatbot.ChatService;
+import chatbot.Json;
 import data.dao.ProductDAO;
 import data.impl.ProductImpl;
 import jakarta.servlet.ServletException;
@@ -11,221 +9,195 @@ import jakarta.servlet.annotation.WebServlet;
 import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import jakarta.servlet.http.HttpSession;
 import java.io.IOException;
 import java.io.PrintWriter;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import model.Product;
 
 /**
+ * API chatbot: POST /api/chatbot  (message=...)  ->  {"reply":"...","source":"gemini|local","products":[...]}
+ *                POST /api/chatbot  (reset=1)     ->  xoá lịch sử hội thoại trong session.
  *
- * @author Admin
+ * Servlet chỉ lo phần HTTP (kiểm tra đầu vào, giới hạn tốc độ, lịch sử theo session, JSON);
+ * toàn bộ logic trả lời nằm trong package chatbot.
  */
 @WebServlet(name = "ChatBotServlet", urlPatterns = {"/api/chatbot"})
 public class ChatBotServlet extends HttpServlet {
 
-    /**
-     * Processes requests for both HTTP <code>GET</code> and <code>POST</code>
-     * methods.
-     *
-     * @param request servlet request
-     * @param response servlet response
-     * @throws ServletException if a servlet-specific error occurs
-     * @throws IOException if an I/O error occurs
-     */
-    protected void processRequest(HttpServletRequest request, HttpServletResponse response)
-            throws ServletException, IOException {
-        response.setContentType("text/html;charset=UTF-8");
-        try (PrintWriter out = response.getWriter()) {
-            /* TODO output your page here. You may use following sample code. */
-            out.println("<!DOCTYPE html>");
-            out.println("<html>");
-            out.println("<head>");
-            out.println("<title>Servlet ChatBotServlet</title>");
-            out.println("</head>");
-            out.println("<body>");
-            out.println("<h1>Servlet ChatBotServlet at " + request.getContextPath() + "</h1>");
-            out.println("</body>");
-            out.println("</html>");
-        }
-    }
-    // Dán Gemini API Key của bạn vào đây (lấy miễn phí tại aistudio.google.com)
-    // Nếu để trống, hệ thống sẽ tự chạy chế độ Trợ lý Nội bộ thông minh dựa trên MySQL
-    // Đọc tự động từ mục Environment trên Render
-    private static final String GEMINI_API_KEY = System.getenv("GEMINI_API_KEY");
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
-    private static String cachedCatalogSummary = null;
-    private static long lastCacheTime = 0;
+    private static final Logger LOG = Logger.getLogger(ChatBotServlet.class.getName());
 
-    private String escapeJson(String text) {
-        if (text == null) {
-            return "";
-        }
-        return text.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "");
-    }
+    private static final int MAX_MESSAGE_LENGTH = 500;
+    private static final int MAX_HISTORY_TURNS = 6;
+    private static final int MAX_TURN_CHARS = 600;
+    private static final String HISTORY_ATTR = "chatbot.history";
 
-    // <editor-fold defaultstate="collapsed" desc="HttpServlet methods. Click on the + sign on the left to edit the code.">
-    /**
-     * Handles the HTTP <code>GET</code> method.
-     *
-     * @param request servlet request
-     * @param response servlet response
-     * @throws ServletException if a servlet-specific error occurs
-     * @throws IOException if an I/O error occurs
-     */
+    // Giới hạn tốc độ theo IP: endpoint công khai + Gemini có hạn mức -> tránh bị spam làm cạn quota
+    private static final int RATE_LIMIT_PER_MINUTE = 15;
+    private static final Map<String, Deque<Long>> HITS = new ConcurrentHashMap<>();
+
+    // Danh mục sản phẩm lưu tạm 60 giây để mỗi tin nhắn không phải truy vấn MySQL lại
+    private static final long CATALOG_TTL_MS = 60_000;
+
+    private final ProductDAO productDao = new ProductImpl();
+    private volatile List<Product> catalogCache = List.of();
+    private volatile long catalogLoadedAt;
+    private ChatService service;
+
     @Override
-    protected void doGet(HttpServletRequest request, HttpServletResponse response)
-            throws ServletException, IOException {
-        processRequest(request, response);
+    public void init() throws ServletException {
+        service = ChatService.create(getServletContext());
     }
 
-    /**
-     * Handles the HTTP <code>POST</code> method.
-     *
-     * @param request servlet request
-     * @param response servlet response
-     * @throws ServletException if a servlet-specific error occurs
-     * @throws IOException if an I/O error occurs
-     */
+    @Override
+    protected void doGet(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        response.setHeader("Allow", "POST");
+        writeJson(response, HttpServletResponse.SC_METHOD_NOT_ALLOWED, "{\"error\":\"Chỉ hỗ trợ POST\"}");
+    }
+
     @Override
     protected void doPost(HttpServletRequest request, HttpServletResponse response)
             throws ServletException, IOException {
         request.setCharacterEncoding("UTF-8");
-        response.setContentType("application/json; charset=UTF-8");
 
-        String userMessage = request.getParameter("message");
-        if (userMessage == null || userMessage.trim().isEmpty()) {
-            userMessage = "Tư vấn cây cảnh";
-        }
-
-        ProductDAO productDao = new ProductImpl();
-        List<Product> allProducts = productDao.getAll();
-
-        // 1. Tìm tối đa 2 cây trong kho khớp với từ khóa của khách để đính kèm thẻ mua hàng
-        List<Product> matchedProducts = productDao.searchQuick(userMessage, 2);
-
-        // 2. Tạo câu trả lời từ Gemini AI (nếu có API Key) hoặc Trợ lý Nội bộ
-        String aiReply;
-        if (GEMINI_API_KEY != null && !GEMINI_API_KEY.isBlank()) {
-            aiReply = callGeminiAI(userMessage, allProducts);
-        } else {
-            aiReply = generateSmartLocalReply(userMessage, matchedProducts);
-        }
-
-        // 3. Đóng gói JSON trả về gồm: câu trả lời (reply) + danh sách cây gợi ý (products)
-        StringBuilder json = new StringBuilder("{");
-        json.append("\"reply\":\"").append(escapeJson(aiReply)).append("\",");
-        json.append("\"products\":[");
-        for (int i = 0; i < matchedProducts.size(); i++) {
-            Product p = matchedProducts.get(i);
-            json.append("{")
-                    .append("\"id\":").append(p.getId()).append(",")
-                    .append("\"name\":\"").append(escapeJson(p.getName())).append("\",")
-                    .append("\"price\":").append((long) p.getPrice()).append(",")
-                    .append("\"image\":\"").append(escapeJson(p.getImage())).append("\"")
-                    .append("}");
-            if (i < matchedProducts.size() - 1) {
-                json.append(",");
+        if ("1".equals(request.getParameter("reset"))) {
+            HttpSession s = request.getSession(false);
+            if (s != null) {
+                s.removeAttribute(HISTORY_ATTR);
             }
+            writeJson(response, HttpServletResponse.SC_OK, "{\"ok\":true}");
+            return;
         }
-        json.append("]}");
 
-        try (PrintWriter out = response.getWriter()) {
-            out.print(json.toString());
+        String message = request.getParameter("message");
+        message = message == null ? "" : message.trim();
+        if (message.isEmpty()) {
+            writeJson(response, HttpServletResponse.SC_BAD_REQUEST, "{\"error\":\"Bạn chưa nhập câu hỏi.\"}");
+            return;
         }
-    }
+        if (message.length() > MAX_MESSAGE_LENGTH) {
+            writeJson(response, HttpServletResponse.SC_BAD_REQUEST,
+                    "{\"error\":\"Câu hỏi quá dài (tối đa " + MAX_MESSAGE_LENGTH + " ký tự).\"}");
+            return;
+        }
+        if (!allow(request.getRemoteAddr())) {
+            response.setHeader("Retry-After", "30");
+            writeJson(response, 429, "{\"error\":\"Bạn gửi hơi nhanh, đợi vài giây rồi hỏi tiếp nhé!\"}");
+            return;
+        }
 
-    // Gọi Gemini 2.5 Flash API bằng HttpClient chuẩn của Java 11+
-    private String callGeminiAI(String userMessage, List<Product> catalog) {
         try {
-            String apiKey = (GEMINI_API_KEY != null) ? GEMINI_API_KEY.trim() : "";
+            HttpSession session = request.getSession(true);
+            List<ChatService.Turn> history = historyOf(session);
 
-            // Cache danh sách 57 cây trong 10 phút để không phải tạo lại chuỗi mỗi lần chat
-            if (cachedCatalogSummary == null || System.currentTimeMillis() - lastCacheTime > 600_000) {
-                StringBuilder sb = new StringBuilder("Danh sách cây tại Plants_shop:\n");
-                for (Product p : catalog) {
-                    sb.append(String.format("- %s | Giá: %,.0fđ | Sáng: %s | Mức độ: %s\n",
-                            p.getName(), p.getPrice(), p.getLightLevel(), p.getCareDifficulty()));
+            ChatService.Reply reply = service.answer(message, ChatService.tail(history, MAX_HISTORY_TURNS), catalog());
+
+            synchronized (history) {
+                history.add(new ChatService.Turn(clip(message), clip(reply.text())));
+                while (history.size() > MAX_HISTORY_TURNS * 2) {
+                    history.remove(0);
                 }
-                cachedCatalogSummary = sb.toString();
-                lastCacheTime = System.currentTimeMillis();
             }
-
-            String systemPrompt = "Bạn là Nghệ nhân tư vấn cây cảnh của Plants_shop. "
-                    + "Trả lời ngắn gọn (2-3 câu), tự nhiên bằng tiếng Việt, KHÔNG dùng ký tự định dạng markdown như ** hay #, dựa trên kho cây:\n"
-                    + cachedCatalogSummary + "\nKhách hỏi: " + userMessage;
-
-            // Tắt thinkingBudget (= 0) và giới hạn maxOutputTokens để phản hồi tức thì
-            String requestBody = "{"
-                    + "\"contents\":[{\"parts\":[{\"text\":\"" + escapeJson(systemPrompt) + "\"}]}],"
-                    + "\"generationConfig\":{\"maxOutputTokens\":250,\"temperature\":0.7,\"thinkingConfig\":{\"thinkingBudget\":0}}"
-                    + "}";
-
-            HttpRequest httpRequest = HttpRequest.newBuilder()
-                    .uri(URI.create("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=" + apiKey))
-                    .header("Content-Type", "application/json")
-                    .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8))
-                    .build();
-
-            HttpResponse<String> httpResponse = HTTP_CLIENT.send(httpRequest, HttpResponse.BodyHandlers.ofString());
-            String body = httpResponse.body();
-
-            int textIdx = body.indexOf("\"text\":");
-            if (textIdx != -1) {
-                int startQuote = body.indexOf("\"", textIdx + 7) + 1;
-                int endQuote = startQuote;
-                while (endQuote < body.length()) {
-                    if (body.charAt(endQuote) == '"' && body.charAt(endQuote - 1) != '\\') {
-                        break;
-                    }
-                    endQuote++;
-                }
-                return body.substring(startQuote, endQuote)
-                        .replace("\\n", "\n")
-                        .replace("\\\"", "\"");
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+            writeJson(response, HttpServletResponse.SC_OK, toJson(reply));
+        } catch (RuntimeException e) {
+            LOG.log(Level.SEVERE, "Chatbot gặp lỗi không mong đợi", e);
+            writeJson(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+                    "{\"error\":\"Chatbot đang gặp sự cố, bạn thử lại sau giây lát nhé.\"}");
         }
-        return "Chào bạn! Vườn cây Plants_shop sẵn sàng hỗ trợ chọn cây theo ánh sáng phòng và hướng dẫn trị vàng lá. Bạn muốn tìm cây cho không gian nào ạ?";
     }
 
-    // Chế độ dự phòng thông minh: Phân tích ý định & truy xuất CSDL ngay cả khi chưa nhập API Key
-    private String generateSmartLocalReply(String msg, List<Product> matched) {
-        String lower = msg.toLowerCase();
-        if (lower.contains("vàng lá") || lower.contains("úng") || lower.contains("bệnh")) {
-            return "Cây bị vàng lá thường do tưới quá nhiều nước gây úng rễ hoặc thiếu sáng. Bạn nên cắt bỏ lá vàng, ngưng tưới 3-4 ngày cho khô mặt đất và bổ sung dinh dưỡng phục hồi rễ bên dưới nhé!";
+    // ------------------------------------------------------------------ dữ liệu
+
+    private List<Product> catalog() {
+        long now = System.currentTimeMillis();
+        List<Product> cached = catalogCache;
+        if (!cached.isEmpty() && now - catalogLoadedAt < CATALOG_TTL_MS) {
+            return cached;
         }
-        if (lower.contains("bàn") || lower.contains("văn phòng") || lower.contains("trong nhà")) {
-            return "Với không gian phòng kín hoặc bàn làm việc ít nắng, bạn nên ưu tiên các dòng chịu bóng tốt và lọc không khí như Kim Tiền, Lưỡi Hổ hoặc Trầu Bà. Dưới đây là gợi ý phù hợp từ vườn:";
+        List<Product> fresh = productDao.getAll();
+        if (fresh != null && !fresh.isEmpty()) { // không cache kết quả rỗng (DB lỗi thoáng qua)
+            catalogCache = List.copyOf(fresh);
+            catalogLoadedAt = now;
+            return catalogCache;
         }
-        if (lower.contains("phong thủy") || lower.contains("tài lộc")) {
-            return "Để thu hút vượng khí và tài lộc, Cây Kim Ngân, Kim Tiền và Phát Tài Núi là lựa chọn hàng đầu vì tán lá xanh mướt quanh năm và rất dễ chăm sóc.";
-        }
-        if (!matched.isEmpty()) {
-            return "Mình đã tìm thấy mẫu cây phù hợp với nhu cầu của bạn trong vườn Plants_shop. Bạn bấm vào thẻ bên dưới để xem chỉ số ánh sáng và cách tưới chi tiết nhé!";
-        }
-        return "Chào bạn! Mình là Trợ lý Nghệ nhân của Plants_shop. Bạn có thể hỏi mình về: chọn cây để bàn ít nắng, cây phong thủy, hoặc cách xử lý khi cây bị vàng lá nhé!";
+        return cached; // DB đang lỗi: dùng bản cũ nếu có
     }
 
-    /**
-     * Returns a short description of the servlet.
-     *
-     * @return a String containing servlet description
-     */
+    @SuppressWarnings("unchecked")
+    private static List<ChatService.Turn> historyOf(HttpSession session) {
+        synchronized (session) {
+            Object h = session.getAttribute(HISTORY_ATTR);
+            if (h instanceof List) {
+                return (List<ChatService.Turn>) h;
+            }
+            List<ChatService.Turn> created = new ArrayList<>();
+            session.setAttribute(HISTORY_ATTR, created);
+            return created;
+        }
+    }
+
+    private static String clip(String s) {
+        return s.length() <= MAX_TURN_CHARS ? s : s.substring(0, MAX_TURN_CHARS);
+    }
+
+    private static boolean allow(String key) {
+        long now = System.currentTimeMillis();
+        if (HITS.size() > 5000) {
+            HITS.clear();
+        }
+        Deque<Long> q = HITS.computeIfAbsent(key == null ? "?" : key, k -> new ArrayDeque<>());
+        synchronized (q) {
+            while (!q.isEmpty() && now - q.peekFirst() > 60_000) {
+                q.pollFirst();
+            }
+            if (q.size() >= RATE_LIMIT_PER_MINUTE) {
+                return false;
+            }
+            q.addLast(now);
+            return true;
+        }
+    }
+
+    // ------------------------------------------------------------------ JSON
+
+    private static String toJson(ChatService.Reply r) {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"reply\":").append(Json.quote(r.text()));
+        sb.append(",\"source\":").append(Json.quote(r.source()));
+        sb.append(",\"products\":[");
+        for (int i = 0; i < r.products().size(); i++) {
+            Product p = r.products().get(i);
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append("{\"id\":").append(p.getId())
+                    .append(",\"name\":").append(Json.quote(p.getName()))
+                    .append(",\"price\":").append((long) p.getPrice())
+                    .append(",\"image\":").append(Json.quote(p.getImage()))
+                    .append(",\"inStock\":").append(p.getStock() > 0)
+                    .append('}');
+        }
+        return sb.append("]}").toString();
+    }
+
+    private static void writeJson(HttpServletResponse response, int status, String json) throws IOException {
+        response.setStatus(status);
+        response.setContentType("application/json; charset=UTF-8");
+        response.setHeader("Cache-Control", "no-store");
+        try (PrintWriter out = response.getWriter()) {
+            out.print(json);
+        }
+    }
+
     @Override
     public String getServletInfo() {
-        return "Short description";
-    }// </editor-fold>
-
+        return "Chatbot tư vấn cây cảnh (Gemini + trợ lý nội bộ)";
+    }
 }

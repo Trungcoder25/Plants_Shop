@@ -6,8 +6,8 @@
 
 <%-- Cấu hình thông tin tài khoản nhận tiền của Shop (Có thể thay bằng STK thật của bạn để test) --%>
 <c:set var="bankId" value="MB"/>
-<c:set var="accountNo" value="0987654321"/>
-<c:set var="accountName" value="PLANTS SHOP GARDEN"/>
+<c:set var="accountNo" value="0977975852"/>
+<c:set var="accountName" value="NGUYEN DUC TRUNG"/>
 <fmt:formatNumber value="${order.totalAmount}" pattern="0" var="rawAmount"/>
 <c:set var="transferContent" value="PLANTS${order.id}"/>
 

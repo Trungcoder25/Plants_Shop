@@ -8,3 +8,6 @@
 .DS_Store
 Thumbs.db
 *.log
+
+# Cấu hình chatbot (chứa API key)
+/web/WEB-INF/chatbot.properties

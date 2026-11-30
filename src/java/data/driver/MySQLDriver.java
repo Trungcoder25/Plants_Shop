@@ -12,6 +12,7 @@ import java.sql.*;
  * @author Admin
  */
 public class MySQLDriver {
+    
     public static Connection getConnection(){
         try {
             Class.forName("com.mysql.cj.jdbc.Driver");

@@ -1,0 +1,13 @@
+# Cấu hình chatbot. Cách dùng:
+#   1) Sao chép file này thành  chatbot.properties  (cùng thư mục WEB-INF)
+#   2) Điền API key lấy miễn phí tại https://aistudio.google.com/apikey
+#   3) Clean and Build rồi chạy lại Tomcat
+# Không có file / để trống key => chatbot chạy bằng Trợ lý nội bộ (dữ liệu MySQL), không cần Internet.
+# Biến môi trường GEMINI_API_KEY, GEMINI_MODEL (hoặc -DGEMINI_API_KEY=...) được ưu tiên hơn file này.
+# KHÔNG commit chatbot.properties lên GitHub (đã được thêm vào .gitignore).
+
+gemini.apiKey=
+
+# Tên model Gemini. Google đổi/ngừng model theo thời gian, nếu log báo HTTP 404 thì đổi sang model còn hoạt động:
+# https://ai.google.dev/gemini-api/docs/models
+gemini.model=gemini-3.5-flash
